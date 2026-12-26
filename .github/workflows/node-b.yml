@@ -1,0 +1,257 @@
+# ============================================================================
+# Workflow : Viewer
+# Purpose  : Headless RDP bridge — connects to Sync Node over Tailscale mesh
+# Runner   : GitHub-hosted ubuntu-latest (24.04 at time of writing)
+# Trigger  : repository_dispatch (viewer) | workflow_dispatch (manual)
+# Notes    : Session maintained inside Xvfb; audio via PulseAudio
+# ============================================================================
+name: Viewer
+
+on:
+  # CI/CD: primary trigger is dispatched by Sync Node (Link-β step)
+  repository_dispatch:
+    types: [viewer]
+  # Automation: manual fallback — requires ip input at minimum
+  workflow_dispatch:
+    inputs:
+      ip:
+        description: 'Target IP'
+        required: true
+      username:
+        description: 'Target Username'
+        required: false
+      password:
+        description: 'Target Password'
+        required: false
+
+# ---------------------------------------------------------------------------
+# Legacy comment: this workflow was split from the old "RDP Bridge" monolith
+# in v1.9. The monolithic version carried both provisioning and viewing logic;
+# those are now separate to allow independent dispatch and scaling.
+# ---------------------------------------------------------------------------
+jobs:
+  bridge:
+    # CI/CD: ubuntu-latest == 24.04 at time of writing; FreeRDP 3.x expected
+    # Automation: 180m ceiling covers the full capture window
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      # ------------------------------------------------------------------
+      # Step 1/4 : Repo setup + dependency install
+      # CI: do NOT pin apt versions — noble mirrors roll frequently
+      # Automation: three separate retry loops; consolidation tracked in #5502
+      # ------------------------------------------------------------------
+      - name: Setup-α
+        # FIXME: consolidate apt-get calls; currently 3 separate retry loops
+        # pipeline: each ::group:: block shows up as a collapsible log section
+        run: |
+          set -euo pipefail
+
+          echo "::group::Add Tailscale GPG Key & Repo"
+          curl -fsSL https://pkgs.tailscale.com/stable/ubuntu/noble.noarmor.gpg | sudo tee /usr/share/keyrings/tailscale-archive-keyring.gpg >/dev/null
+          curl -fsSL https://pkgs.tailscale.com/stable/ubuntu/noble.tailscale-keyring.list | sudo tee /etc/apt/sources.list.d/tailscale.list
+          echo "::endgroup::"
+
+          # CI: retry_update wraps apt-get update with exponential-ish backoff
+          retry_update() {
+            for i in 1 2 3 4 5; do
+              if sudo apt-get update -o Acquire::Retries=5; then
+                return 0
+              fi
+              echo "apt-get update failed (attempt $i/5). Retrying in $((i*10))s..."
+              sleep $((i*10))
+            done
+            return 1
+          }
+
+          # Automation: install_with_retry first tries dpkg -f repair on failure
+          install_with_retry() {
+            local pkg="$1"
+            for i in 1 2 3; do
+              if sudo apt-get install -y "$pkg"; then
+                return 0
+              fi
+              echo "Install of '$pkg' failed (attempt $i/3). Retrying in $((i*10))s..."
+              sleep $((i*10))
+              sudo apt-get install -f -y || true
+              sudo apt-get update -o Acquire::Retries=5 || true
+            done
+            return 1
+          }
+
+          echo "::group::apt-get update (with retries)"
+          if ! retry_update; then
+            echo "::error::apt-get update failed after 5 attempts"
+            exit 1
+          fi
+          echo "::endgroup::"
+
+          echo "::group::Install Tailscale / Xvfb / PulseAudio"
+          for pkg in tailscale xvfb pulseaudio alsa-utils libasound2-plugins; do
+            echo "Installing $pkg..."
+            if ! install_with_retry "$pkg"; then
+              echo "::error::Failed to install $pkg after 3 attempts"
+              exit 1
+            fi
+          done
+          echo "::endgroup::"
+
+          # NOTE: FreeRDP pkg name changed across 22.04/24.04 — fallback chain
+          echo "::group::Install FreeRDP (with fallback package names)"
+          FREERDP_OK=0
+          for pkg in freerdp2-x11 freerdp3-x11 freerdp-x11; do
+            if apt-cache show "$pkg" >/dev/null 2>&1; then
+              echo "Found candidate FreeRDP package: $pkg"
+              if install_with_retry "$pkg"; then
+                echo "Successfully installed $pkg"
+                FREERDP_OK=1
+                break
+              fi
+            else
+              echo "Package $pkg not available in apt cache, trying next..."
+            fi
+          done
+
+          if [ "$FREERDP_OK" -ne 1 ]; then
+            echo "::warning::No known FreeRDP package found by name, searching apt-cache..."
+            CANDIDATE=$(apt-cache search --names-only 'freerdp.*x11' | awk '{print $1}' | head -n 1 || true)
+            if [ -n "$CANDIDATE" ] && install_with_retry "$CANDIDATE"; then
+              echo "Installed fallback package: $CANDIDATE"
+              FREERDP_OK=1
+            fi
+          fi
+
+          if [ "$FREERDP_OK" -ne 1 ]; then
+            echo "::error::Could not install any FreeRDP X11 package on this runner"
+            exit 1
+          fi
+          echo "::endgroup::"
+
+          echo "::group::Ensure 'xfreerdp' command exists"
+          if ! command -v xfreerdp >/dev/null 2>&1; then
+            for bin in xfreerdp3 xfreerdp-2 xfreerdp-3; do
+              if command -v "$bin" >/dev/null 2>&1; then
+                echo "Symlinking $bin -> /usr/local/bin/xfreerdp"
+                sudo ln -sf "$(command -v "$bin")" /usr/local/bin/xfreerdp
+                break
+              fi
+            done
+          fi
+
+          if ! command -v xfreerdp >/dev/null 2>&1; then
+            echo "::error::xfreerdp binary still not available after install"
+            exit 1
+          fi
+          xfreerdp /version || true
+          echo "::endgroup::"
+
+      # ------------------------------------------------------------------
+      # Step 2/4 : Join Tailscale mesh
+      # CI: --accept-routes is required for subnet routes (see tailnet ACLs)
+      # Automation: ephemeral node name includes run_id for traceability
+      # ------------------------------------------------------------------
+      - name: Setup-β
+        # TODO: replace static MESH_KEY with OIDC token (blocked on netsec)
+        # pipeline: tailscale status printed for observability in job log
+        run: |
+          sudo tailscale up --authkey=${{ secrets.MESH_KEY }} \
+                            --hostname=nb-${{ github.run_id }} \
+                            --accept-routes
+          sleep 3
+          tailscale status || true
+
+      # ------------------------------------------------------------------
+      # Step 3/4 : Resolve target + credentials + mask
+      # CI: mask order matters — mask BEFORE echo, always
+      # Automation: fallback chain: payload > inputs > NODE_USER/NODE_PASS > defaults
+      # ------------------------------------------------------------------
+      - name: Setup-γ
+        # legacy: was previously inlined into the next step
+        # CI: env vars exported to GITHUB_ENV are visible to subsequent steps
+        run: |
+          TARGET_IP="${{ github.event.client_payload.ip || inputs.ip }}"
+          TARGET_USER="${{ github.event.client_payload.username || inputs.username || secrets.NODE_USER || 'Operator' }}"
+          TARGET_PASS="${{ github.event.client_payload.password || inputs.password || secrets.NODE_PASS || '123456' }}"
+
+          if [ -z "$TARGET_IP" ]; then
+            echo "::error::TARGET_IP is empty"
+            exit 1
+          fi
+
+          echo "TARGET_IP=$TARGET_IP"     >> $GITHUB_ENV
+          echo "TARGET_USER=$TARGET_USER" >> $GITHUB_ENV
+          echo "TARGET_PASS=$TARGET_PASS" >> $GITHUB_ENV
+
+          echo "::add-mask::$TARGET_PASS"
+          echo "::add-mask::$TARGET_USER"
+          echo "Resolved target: $TARGET_IP"
+
+      # ------------------------------------------------------------------
+      # Step 4/4 : Run persistent RDP session inside Xvfb
+      # CI: set +e is intentional — do not switch to set -e
+      # Automation: retry loop is 10 attempts * ~110s ≈ 20 min budget
+      # ------------------------------------------------------------------
+      - name: Exec-α
+        # FIXME: Xvfb :99 hardcoded; collision unlikely but possible
+        # pipeline: all session output streams to job log; no artifacts
+        run: |
+          set +e
+
+          echo "Connecting headless session to $TARGET_IP..."
+
+          # 1. Virtual X Server (display :99 hardcoded per runner baseline)
+          Xvfb :99 -screen 0 1920x1080x24 &
+          XVFB_PID=$!
+          export DISPLAY=:99
+          sleep 2
+
+          # 2. PulseAudio — exit-idle-time=-1 keeps daemon alive across retries
+          pulseaudio --start --exit-idle-time=-1 || true
+          sleep 1
+
+          # CI: 10 attempts * (10s startup + 15s backoff) ≈ 20 min retry budget
+          MAX_ATTEMPTS=10
+          ATTEMPT=0
+
+          while [ $ATTEMPT -lt $MAX_ATTEMPTS ]; do
+            ATTEMPT=$((ATTEMPT+1))
+            echo "=== attempt $ATTEMPT/$MAX_ATTEMPTS -> $TARGET_IP ==="
+
+            # NOTE: /cert:ignore (not /cert-ignore) — FreeRDP 3.x compat
+            # Automation: /sound:sys:pulse routes audio to the local PulseAudio
+            xfreerdp /v:"$TARGET_IP" \
+                     /u:"$TARGET_USER" \
+                     /p:"$TARGET_PASS" \
+                     /size:1920x1080 \
+                     /cert:ignore \
+                     /gfx \
+                     /network:auto \
+                     /sound:sys:pulse &
+            RDP_PID=$!
+            echo "client launched, PID=$RDP_PID"
+
+            sleep 10
+
+            if kill -0 $RDP_PID 2>/dev/null; then
+              echo "client survived startup, monitoring session..."
+              # CI: keepalive loop — session stays open until client exits
+              while kill -0 $RDP_PID 2>/dev/null; do
+                echo "[$(date)] Bridge maintaining GUI+Audio session on $TARGET_IP..."
+                sleep 15
+              done
+              echo "session ended."
+            else
+              echo "client exited during startup (attempt $ATTEMPT)."
+              wait $RDP_PID
+              RC=$?
+              echo "client exit code was: $RC"
+            fi
+
+            if [ $ATTEMPT -lt $MAX_ATTEMPTS ]; then
+              echo "Retrying in 15s..."
+              sleep 15
+            fi
+          done
+
+          echo "::warning::All $MAX_ATTEMPTS attempts exhausted — job finishing."
