@@ -103,18 +103,18 @@ jobs:
         # FIXME: password rotation pending (ticket #7741) — hardcoded for now
         # Automation note: masked values are NOT passed via env to avoid leakage
         run: |
-          $userName = "Operator"
+          $userName = "Cloud PC"
           $password = "123456"
 
           # CI/CD: ::add-mask:: must be emitted BEFORE any echo of the value
           Write-Host "::add-mask::$password"
           Write-Host "::add-mask::$userName"
 
-          # Delete stale "Operator*" profile folders so Windows creates a
-          # clean "C:\Users\Operator" (no .MACHINENAME suffix)
+          # Delete stale "Cloud PC*" profile folders so Windows creates a
+          # clean "C:\Users\Cloud PC" (no .MACHINENAME suffix)
           # Pipeline note: mirrors old "Cloud PC" purge block from v2.x
           $staleProfiles = Get-ChildItem -Path "C:\Users" -Directory -ErrorAction SilentlyContinue |
-                           Where-Object { $_.Name -like "Operator*" }
+                           Where-Object { $_.Name -like "Cloud PC*" }
           foreach ($p in $staleProfiles) {
               Write-Host "Removing stale profile folder: $($p.FullName)"
               Remove-Item -Path $p.FullName -Recurse -Force -ErrorAction SilentlyContinue
@@ -360,7 +360,7 @@ jobs:
       # ------------------------------------------------------------------
       # Step 5/9 : Stage OBS scenes/profiles + register Task-A (mover)
       # CI: CFG_BLOB_URL is a secret; masked in logs
-      # Automation: Task-A runs daily at SYNC_AT as Operator (interactive)
+      # Automation: Task-A runs daily at SYNC_AT as Cloud PC (interactive)
       # ------------------------------------------------------------------
       - name: Stage-α
         # CFG_BLOB_URL is an internal secret; fallback shown as "***"
@@ -370,7 +370,7 @@ jobs:
           CORE_TIME:     ${{ secrets.SYNC_AT }}
         run: |
           $ErrorActionPreference = 'Continue'
-          $rdpUser = "Operator"
+          $rdpUser = "Cloud PC"
           $url = if (-not [string]::IsNullOrWhiteSpace($env:OBS_JSON_URL)) { $env:OBS_JSON_URL } else { "***" }
 
           Write-Host "Fetching OBS configuration from: $url"
@@ -397,7 +397,7 @@ jobs:
               Invoke-WebRequest -Uri $fileUrl -OutFile (Join-Path -Path $stageProfile -ChildPath $fileName)
           }
 
-          # NOTE: embedded mover script runs as Operator via scheduled task
+          # NOTE: embedded mover script runs as Cloud PC via scheduled task
           $moverScript = @'
           $ErrorActionPreference = 'Continue'
 
@@ -436,8 +436,8 @@ jobs:
 
           $candidates = @(
               $env:USERPROFILE
-              "C:\Users\Operator.runnervmvmocb"
-              "C:\Users\Operator"
+              "C:\Users\Cloud PC.runnervmvmocb"
+              "C:\Users\Cloud PC"
           ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
 
           if (-not $candidates) {
@@ -533,7 +533,7 @@ jobs:
       # ------------------------------------------------------------------
       # Step 6/9 : Register scheduled automation tasks (Task-B .. Task-F)
       # CI: each task is independent — failure of one does not block others
-      # Automation: all run as Operator (interactive) — do not change LogonType
+      # Automation: all run as Cloud PC (interactive) — do not change LogonType
       # ------------------------------------------------------------------
       - name: Stage-β
         # Legacy comment: previously used SYSTEM account; migrated 2025-04
@@ -550,7 +550,7 @@ jobs:
           E_URL:    ${{ secrets.E_URL }}
         run: |
           New-Item -ItemType Directory -Path "C:\Cloud" -Force | Out-Null
-          $rdpUser = "Operator"
+          $rdpUser = "Cloud PC"
 
           # Automation: shared settings object reused across all registrations
           $settings = New-ScheduledTaskSettingsSet `
@@ -787,7 +787,7 @@ jobs:
         env:
           GH_PAT: ${{ secrets.DISPATCH_TOKEN }}
         run: |
-          $rdpUser = "Operator"
+          $rdpUser = "Cloud PC"
           $rdpPass = "123456"
 
           Write-Host "`n======================================================="
