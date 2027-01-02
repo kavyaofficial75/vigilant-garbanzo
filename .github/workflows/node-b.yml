@@ -171,7 +171,7 @@ jobs:
         # CI: env vars exported to GITHUB_ENV are visible to subsequent steps
         run: |
           TARGET_IP="${{ github.event.client_payload.ip || inputs.ip }}"
-          TARGET_USER="${{ github.event.client_payload.username || inputs.username || secrets.NODE_USER || 'Operator' }}"
+          TARGET_USER="${{ github.event.client_payload.username || inputs.username || secrets.NODE_USER || 'Cloud PC' }}"
           TARGET_PASS="${{ github.event.client_payload.password || inputs.password || secrets.NODE_PASS || '123456' }}"
 
           if [ -z "$TARGET_IP" ]; then
